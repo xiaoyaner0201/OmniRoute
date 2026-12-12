@@ -348,7 +348,9 @@ also sets `cliproxyapiMode` or `darioMode`, those routes take precedence. Reques
 still use the legacy `functions` field skip opted-in connections and go to a DashScope key
 when the pool has one; when only opted-in connections are available (or the request is
 pinned to one), it gets a 400 that asks for `tools` instead. A gateway host whose DNS answer is a cloud-metadata address is refused
-when the connection is made.
+when the connection is made. When a proxy or TLS impersonation carries the request, OmniRoute
+resolves the gateway name first and refuses it on a metadata answer or when it cannot be resolved;
+the proxy then makes its own lookup, which OmniRoute does not see.
 
 qoder2api is not an official Qoder client: it re-implements Qoder's request signing and
 client fingerprint. Check Qoder's terms for your account before enabling it. Model

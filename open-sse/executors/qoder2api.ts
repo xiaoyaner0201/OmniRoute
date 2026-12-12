@@ -31,6 +31,7 @@ import {
 import { stripInternalBodyFields } from "../config/cliFingerprints.ts";
 import { QODER2API_CONFIG_INVALID_CODE } from "../config/constants.ts";
 import { isCloudMetadataHost } from "@/shared/network/outboundUrlGuard";
+import { resolveHostnameAddresses } from "@/shared/network/dnsPinnedFetch";
 import { getGuardedDispatcher } from "../utils/connectGuardDispatcher.ts";
 import { resolveFetchStartTimeout } from "../utils/fetchStartTimeoutPolicy.ts";
 import { canGuardDirectConnection } from "./dispatchPin.ts";
@@ -38,6 +39,7 @@ import { hasQoderLegacyFunctions, liftLegacyHistory } from "../services/qoderCap
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:8790";
 const REALMS = new Set(["cn", "intl"]);
+const GATEWAY_LOOKUP_TIMEOUT_MS = 5000;
 
 /**
  * Resolve the gateway base URL from `QODER2API_URL` (default http://127.0.0.1:8790).
@@ -65,6 +67,40 @@ export function resolveQoder2apiBaseUrl(raw = process.env.QODER2API_URL): string
   // Origin + path only (query/fragment dropped); a trailing /v1 in any case is removed.
   const path = parsed.pathname.replace(/\/+$/, "").replace(/\/v1$/i, "");
   return `${parsed.origin}${path}`;
+}
+
+function lookupGatewayHost(hostname: string): Promise<Array<{ address: string }>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("lookup timed out")), GATEWAY_LOOKUP_TIMEOUT_MS);
+    timer.unref?.();
+  });
+  return Promise.race([resolveHostnameAddresses(hostname), deadline]).finally(() =>
+    clearTimeout(timer)
+  );
+}
+
+/**
+ * Check the gateway name on the routes the connect-time guard cannot cover: a proxy, TLS
+ * impersonation or the explicit direct-fetch context resolves the name itself, out of our reach.
+ * Resolve it here and refuse it when any answer is a cloud-metadata address, or when it cannot be
+ * resolved within the deadline (fail closed). Loopback and LAN answers stay allowed. Returns the
+ * refusal reason, or null when the request may go ahead.
+ *
+ * This narrows, but cannot close, the gap: the proxy or the TLS client makes its own lookup
+ * later. The ordinary direct route needs no pre-check, its connection is guarded.
+ */
+export async function checkQoder2apiGatewayRoute(url: string): Promise<string | null> {
+  if (canGuardDirectConnection("qoder2api", url)) return null;
+  let addresses: Array<{ address: string }>;
+  try {
+    addresses = await lookupGatewayHost(new URL(url).hostname);
+  } catch {
+    return "QODER2API_URL host could not be resolved to check it";
+  }
+  return addresses.some(({ address }) => isCloudMetadataHost(address))
+    ? "QODER2API_URL resolves to a cloud-metadata address"
+    : null;
 }
 
 function resolveRealm(raw = process.env.QODER2API_REALM): string | null {
@@ -162,7 +198,9 @@ export class Qoder2apiExecutor extends BaseExecutor {
    * The gateway host comes from QODER2API_URL, not from a connection `baseUrl`, so the shared
    * dispatch guard would only check its name. Connect through a dispatcher that refuses a
    * cloud-metadata DNS answer as well; loopback and LAN gateways stay reachable. Skipped when a
-   * proxy or TLS impersonation carries the request (they resolve the name themselves).
+   * proxy, TLS impersonation or the explicit direct-fetch context carries the request (they
+   * resolve the name themselves); execute() checks the name first on those routes
+   * ({@link checkQoder2apiGatewayRoute}).
    */
   protected dispatchRequest(
     url: string,
@@ -178,6 +216,14 @@ export class Qoder2apiExecutor extends BaseExecutor {
 
   buildUrl(): string {
     return `${resolveQoder2apiBaseUrl()}/v1/chat/completions`;
+  }
+
+  /** {@link buildUrl}, refused (throws) when the gateway name fails the route check. */
+  private async buildCheckedUrl(): Promise<string> {
+    const url = this.buildUrl();
+    const refusal = await checkQoder2apiGatewayRoute(url);
+    if (refusal) throw new Error(refusal);
+    return url;
   }
 
   buildHeaders(_credentials: ProviderCredentials | null, stream = true): Record<string, string> {
@@ -229,7 +275,7 @@ export class Qoder2apiExecutor extends BaseExecutor {
     }
     let url: string;
     try {
-      url = this.buildUrl();
+      url = await this.buildCheckedUrl();
     } catch (err) {
       input.log?.warn?.("QODER2API", err instanceof Error ? err.message : String(err));
       return {

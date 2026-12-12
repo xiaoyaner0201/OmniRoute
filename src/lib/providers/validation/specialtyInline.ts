@@ -8,6 +8,7 @@ import { validateQoderCliPat } from "@omniroute/open-sse/services/qoderCli.ts";
 import { isQoder2apiModeEnabled } from "@omniroute/open-sse/services/qoderCapabilities.ts";
 import {
   buildQoder2apiGatewayHeaders,
+  checkQoder2apiGatewayRoute,
   resolveQoder2apiBaseUrl,
 } from "@omniroute/open-sse/executors/qoder2api.ts";
 import { SAFE_OUTBOUND_FETCH_PRESETS, safeOutboundFetch } from "@/shared/network/safeOutboundFetch";
@@ -112,8 +113,9 @@ export async function validateCursorApiProvider({ apiKey }: { apiKey?: string })
 /**
  * A qoder2api-routed Qoder connection is healthy when its gateway answers an authenticated
  * `GET /v1/models` (the gateway holds the Qoder accounts; the connection's PAT is never sent).
- * The connection is checked at connect time against cloud-metadata answers; loopback and LAN
- * gateways are allowed, as on the chat route.
+ * The gateway name is checked against cloud-metadata answers the same way as on the chat route
+ * (at connect time, or first on a proxy / TLS / explicit-direct route); loopback and LAN gateways
+ * are allowed.
  */
 async function validateQoder2apiGateway() {
   let baseUrl: string;
@@ -122,6 +124,8 @@ async function validateQoder2apiGateway() {
   } catch (error) {
     return { valid: false, error: sanitizeErrorMessage(error), unsupported: false };
   }
+  const refusal = await checkQoder2apiGatewayRoute(`${baseUrl}/v1/models`);
+  if (refusal) return { valid: false, error: refusal, unsupported: false, securityBlocked: true };
   try {
     const res = await safeOutboundFetch(`${baseUrl}/v1/models`, {
       ...SAFE_OUTBOUND_FETCH_PRESETS.validationRead,
