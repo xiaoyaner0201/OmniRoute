@@ -1,0 +1,21 @@
+{
+  "note": "Exact text replacements applied to a copy of the Dockerfile before building. Each `find` must occur exactly `count` times, otherwise the build is refused, so an upstream rewording can never silently drop a pin. The source tree itself is not modified.",
+  "pins": [
+    {
+      "id": "npm-version",
+      "input": "npm_version",
+      "why": "The base stage runs `npm install -g npm@latest`, so two builds on different days get different npm trees. Pin it to an explicit version.",
+      "find": "  npm install -g npm@latest; \\",
+      "replace": "  npm install -g npm@{npm_version}; \\",
+      "count": 1
+    },
+    {
+      "id": "apt-snapshot",
+      "input": "apt_snapshot",
+      "why": "`apt-get upgrade` installs whatever Debian published that day. Read packages from snapshot.debian.org at a fixed point in time instead (APT_MIRROR must be a snapshot-layout archive, e.g. http://snapshot.debian.org/archive). Old snapshots are past their Release Valid-Until, so that check is turned off.",
+      "find": "  sed -i -E \"s|https?://deb.debian.org|${APT_MIRROR}|g\" /etc/apt/sources.list.d/debian.sources \\",
+      "replace": "  sed -i -E \"s|https?://deb.debian.org/(debian(-security)?)|${APT_MIRROR}/\\1/{apt_snapshot}|g\" /etc/apt/sources.list.d/debian.sources \\\n  && printf 'Acquire::Check-Valid-Until \"false\";\\n' > /etc/apt/apt.conf.d/99snapshot \\",
+      "count": 1
+    }
+  ]
+}

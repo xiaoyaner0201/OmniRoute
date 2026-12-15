@@ -1,0 +1,217 @@
+name: Reproducible image build
+
+# Manual only. Builds the OmniRoute runner image from a given source ref with
+# pinned inputs (base image digest, npm version, Debian snapshot, normalised
+# permission bits), so that anyone can rebuild the same source and compare the
+# result file by file against another build.
+#
+# Two jobs on purpose: the build job runs third-party install/build scripts and
+# only gets a read-only token; the publish job never runs project code and is
+# the only one allowed to write packages.
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Branch, tag or commit of this repository to build"
+        required: true
+        type: string
+      expect_tree:
+        description: "Optional: full git tree id the source must have (refuse otherwise)"
+        required: false
+        type: string
+        default: ""
+      base_images:
+        description: "External FROM images pinned by digest, space separated: name:tag@sha256:<digest>"
+        required: true
+        type: string
+      npm_version:
+        description: "npm version to install instead of npm@latest (empty = upstream behaviour)"
+        required: false
+        type: string
+        default: ""
+      apt_snapshot:
+        description: "snapshot.debian.org timestamp for apt, e.g. 20261115T000000Z (empty = upstream behaviour)"
+        required: false
+        type: string
+        default: ""
+      normalize_modes:
+        description: "Normalise build-context permission bits (0644/0755)"
+        required: false
+        type: boolean
+        default: true
+      publish:
+        description: "Push the image to ghcr.io"
+        required: false
+        type: boolean
+        default: true
+  # A push to this tooling branch only registers the workflow with GitHub
+  # (dispatch needs a registered workflow); every job below is skipped for it.
+  push:
+    branches: [repro-build]
+    paths: [".github/workflows/repro-build.yml"]
+
+permissions: {}
+
+concurrency:
+  group: repro-build
+  cancel-in-progress: false
+
+env:
+  IMAGE_REPO: ghcr.io/${{ github.repository_owner }}/omniroute-repro
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      tree: ${{ steps.plan.outputs.tree }}
+      image_id: ${{ steps.build.outputs.image_id }}
+    steps:
+      - name: Check out build tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: tooling
+          sparse-checkout: repro
+
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.source_ref }}
+          path: src
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Prepare pinned build
+        id: plan
+        env:
+          EXPECT_TREE: ${{ inputs.expect_tree }}
+          BASE_IMAGES: ${{ inputs.base_images }}
+          NPM_VERSION: ${{ inputs.npm_version }}
+          APT_SNAPSHOT: ${{ inputs.apt_snapshot }}
+          NORMALIZE: ${{ inputs.normalize_modes }}
+        run: |
+          set -euo pipefail
+          tree=$(git -C src rev-parse 'HEAD^{tree}')
+          version=$(node -p "require('./src/package.json').version")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?$ ]] || { echo "::error::unexpected version"; exit 1; }
+          tag="${version}-${tree:0:12}"
+          python3 tooling/repro/prepare.py --src src \
+            --expect-tree "$EXPECT_TREE" --base-images "$BASE_IMAGES" \
+            --npm-version "$NPM_VERSION" --apt-snapshot "$APT_SNAPSHOT" \
+            --normalize-modes "$NORMALIZE" --image "repro-local:$tag" \
+            --pins tooling/repro/pins.json --pinned-dockerfile "$RUNNER_TEMP/Dockerfile.pinned" \
+            --out "$RUNNER_TEMP/plan.json"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        id: build
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker version --format '{{.Server.Version}}'
+          start=$(date +%s)
+          python3 -c 'import json,os,subprocess,sys; sys.exit(subprocess.call(json.load(open(os.environ["RUNNER_TEMP"]+"/plan.json"))["argv"]))' 2>&1 | tee "$RUNNER_TEMP/build.log"
+          echo "build_seconds=$(( $(date +%s) - start ))" | tee -a "$GITHUB_STEP_SUMMARY"
+          id=$(docker image inspect -f '{{.Id}}' "repro-local:$TAG")
+          arch=$(docker image inspect -f '{{.Architecture}}' "repro-local:$TAG")
+          test "$arch" = amd64
+          echo "image_id=$id" >> "$GITHUB_OUTPUT"
+
+      - name: Offline smoke test
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker run -d --name smoke --network none -e REQUIRE_API_KEY=true \
+            --tmpfs /app/data:rw,size=256m,uid=1000,gid=1000,mode=0700 "repro-local:$TAG"
+          check() {
+            for _ in $(seq 60); do
+              got=$(docker exec smoke node -e "fetch('http://127.0.0.1:20128$1').then(r=>console.log(r.status)).catch(()=>console.log('ERR'))" || true)
+              [ "$got" = "$2" ] && { echo "$1 $got"; return 0; }
+              sleep 3
+            done
+            echo "$1 expected $2, got $got"; docker logs --tail 40 smoke; return 1
+          }
+          check /healthz 200
+          check /api/monitoring/health 200
+          check /v1/models 401
+          docker rm -f smoke
+
+      - name: Export image and per-file manifest
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          docker save -o "$RUNNER_TEMP/image.tar" "repro-local:$TAG"
+          python3 tooling/repro/manifest.py "$RUNNER_TEMP/image.tar" out/files.json out/files.sha256
+          cp "$RUNNER_TEMP/plan.json" out/plan.json
+          cp "$RUNNER_TEMP/Dockerfile.pinned" out/Dockerfile.pinned
+          cp "$RUNNER_TEMP/build.log" out/build.log
+          ( cd out && sha256sum files.json files.sha256 plan.json Dockerfile.pinned > SHA256SUMS )
+          gzip -1 -c "$RUNNER_TEMP/image.tar" > "$RUNNER_TEMP/image.tar.gz"
+          sha256sum "$RUNNER_TEMP/image.tar.gz" | tee out/image.tar.gz.sha256
+          ls -l out "$RUNNER_TEMP/image.tar.gz"
+
+      - name: Upload manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: manifest-${{ steps.plan.outputs.tag }}
+          path: out/
+          retention-days: 90
+
+      - name: Upload image archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ steps.plan.outputs.tag }}
+          path: ${{ runner.temp }}/image.tar.gz
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      packages: write
+    steps:
+      - name: Download image archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-${{ needs.build.outputs.tag }}
+
+      - name: Push to ghcr.io
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          WANT_ID: ${{ needs.build.outputs.image_id }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          docker load -i image.tar.gz
+          got=$(docker image inspect -f '{{.Id}}' "repro-local:$TAG")
+          [ "$got" = "$WANT_ID" ] || { echo "loaded $got, built $WANT_ID"; exit 1; }
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          docker tag "repro-local:$TAG" "$IMAGE_REPO:$TAG"
+          docker push "$IMAGE_REPO:$TAG" | tee push.log
+          digest=$(grep -o 'digest: sha256:[0-9a-f]*' push.log | tail -1 | cut -d' ' -f2)
+          docker logout ghcr.io
+          {
+            echo "### Published"
+            echo "- image: \`$IMAGE_REPO:$TAG\`"
+            echo "- digest: \`$digest\`"
+            echo "- local image id: \`$WANT_ID\`"
+          } >> "$GITHUB_STEP_SUMMARY"
