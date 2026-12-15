@@ -48,7 +48,6 @@ on:
   # (dispatch needs a registered workflow); every job below is skipped for it.
   push:
     branches: [repro-build]
-    paths: [".github/workflows/repro-build.yml"]
 
 permissions: {}
 
